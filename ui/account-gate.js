@@ -1,4 +1,4 @@
-/* lw-account — Drop-in Shadow DOM 30-day free-account gate + Settings row */
+/* lw-account: drop-in Shadow DOM 30-day free-account gate + Settings row */
 (function () {
   "use strict";
 
@@ -578,7 +578,7 @@
         <div class="lw-card">
           <div class="lw-badge">100% Free Account</div>
           <h2 id="lw-gate-title">Thanks for using ${appName}</h2>
-          <p>We appreciate you using ${appName}. To continue using it, please sign up for a 100% free account — no strings attached.</p>
+          <p>We appreciate you using ${appName}. To continue using it, please sign up for a 100% free account, no strings attached.</p>
           <p class="lw-sub">Personal emails welcome. No credit card, ever. One free account unlocks all That One apps.</p>
           ${errorHtml}
           ${bodyControls}
@@ -640,7 +640,7 @@
       const days = typeof s.days_remaining === "number" ? s.days_remaining : 0;
       label =
         days > 0
-          ? "Free preview — " + days + " day" + (days === 1 ? "" : "s") + " left"
+          ? "Free to use. In " + days + " day" + (days === 1 ? "" : "s") + " it asks for a free account"
           : "Free account required";
       actionHtml = `<button type="button" class="lw-row-btn lw-row-signin">Sign in (Free)</button>`;
     }
