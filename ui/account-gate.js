@@ -84,6 +84,7 @@
     cfg: {
       apiBase: "/api/account",
       getHeaders: null,
+      openUrl: null,
       onOpenLicense: null,
       onStatusChange: null,
       settingsContainer: null,
@@ -195,7 +196,20 @@
   async function startLogin() {
     try {
       const res = await apiFetch("/start", { method: "POST" });
-      if (res && res.auth_url) state.lastAuthUrl = res.auth_url;
+      if (res && res.auth_url) {
+        state.lastAuthUrl = res.auth_url;
+        if (res.browser_opened === false) {
+          if (typeof state.cfg.openUrl === "function") {
+            try {
+              state.cfg.openUrl(res.auth_url);
+            } catch (_) {}
+          } else {
+            try {
+              window.open(res.auth_url, "_blank", "noopener");
+            } catch (_) {}
+          }
+        }
+      }
       await refresh();
     } catch (err) {
       const msg = (err && err.message) || String(err);
@@ -704,6 +718,7 @@
     if (opts && typeof opts === "object") {
       if (opts.apiBase) state.cfg.apiBase = String(opts.apiBase);
       if (typeof opts.getHeaders === "function") state.cfg.getHeaders = opts.getHeaders;
+      if (typeof opts.openUrl === "function") state.cfg.openUrl = opts.openUrl;
       if (typeof opts.onOpenLicense === "function") state.cfg.onOpenLicense = opts.onOpenLicense;
       if (typeof opts.onStatusChange === "function") state.cfg.onStatusChange = opts.onStatusChange;
       if (opts.settingsContainer) state.settingsEl = opts.settingsContainer;

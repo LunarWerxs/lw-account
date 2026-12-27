@@ -114,6 +114,7 @@ pub struct LoginStart {
     pub ok: bool,
     pub auth_url: String,
     pub session_id: String,
+    pub browser_opened: bool,
 }
 
 /// Error returned by [`AccountGate`] operations.
@@ -329,13 +330,12 @@ impl AccountGate {
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = &g.pending {
-                if open_browser {
-                    let _ = http::open_browser(&p.auth_url);
-                }
+                let opened = open_browser && http::open_browser(&p.auth_url).is_ok();
                 return Ok(LoginStart {
                     ok: true,
                     auth_url: p.auth_url.clone(),
                     session_id: p.session_id.clone(),
+                    browser_opened: opened,
                 });
             }
         }
@@ -441,6 +441,7 @@ impl AccountGate {
             ok: true,
             auth_url,
             session_id,
+            browser_opened: open_browser,
         })
     }
 
@@ -630,6 +631,28 @@ mod tests {
         assert!(after.blocked);
         assert!(t1f.status_at(false, start_t1f + 40 * SECS_PER_DAY, None).blocked);
         assert!(t1c.status_at(false, start_t1f + 40 * SECS_PER_DAY, None).blocked);
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn start_login_single_flight_and_cancel() {
+        let db_path = temp_db_path("start_cancel");
+        let gate = AccountGate::new(test_cfg("t1f", db_path.clone())).unwrap();
+
+        let first = gate.start_login(false).unwrap();
+        assert!(first.ok);
+        assert!(!first.browser_opened);
+        assert!(first.auth_url.starts_with(AUTHORIZE_URL));
+        assert!(gate.status(false).login_pending);
+
+        let second = gate.start_login(false).unwrap();
+        assert_eq!(second.session_id, first.session_id);
+        assert_eq!(second.auth_url, first.auth_url);
+        assert!(!second.browser_opened);
+
+        gate.cancel_login();
+        assert!(!gate.status(false).login_pending);
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }

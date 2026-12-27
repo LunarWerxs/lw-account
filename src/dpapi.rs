@@ -108,4 +108,11 @@ mod tests {
             "tampered DPAPI blob must fail unprotect"
         );
     }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn dpapi_unavailable_on_non_windows() {
+        assert!(protect(b"test").is_none());
+        assert!(unprotect(b"test").is_none());
+    }
 }

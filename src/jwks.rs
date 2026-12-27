@@ -558,6 +558,7 @@ impl BigNat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[cfg(windows)]
