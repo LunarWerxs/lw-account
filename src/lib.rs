@@ -298,8 +298,10 @@ impl AccountGate {
             }
             // Also verify RS256 signature against baked-in JWK; if the signing key rotated
             // before this binary was rebuilt, allow the DPAPI-sealed proof that was verified
-            // over TLS via live JWKS at login time.
-            match jwks::verify_id_token(&row.id_token, &self.cfg.client_id, current_unix, &[]) {
+            // over TLS via live JWKS at login time. Use `current_unix.max(row.signed_in_at)`
+            // so later PC clock drift cannot lock out an already-signed-in user.
+            let verify_now = current_unix.max(row.signed_in_at);
+            match jwks::verify_id_token(&row.id_token, &self.cfg.client_id, verify_now, &[]) {
                 Ok(claims) => claims.sub == row.sub,
                 Err(jwks::VerifyError::UnknownKid(_)) => true,
                 Err(jwks::VerifyError::Invalid(_)) => false,
@@ -307,8 +309,9 @@ impl AccountGate {
         }
         #[cfg(not(windows))]
         {
+            let verify_now = current_unix.max(row.signed_in_at);
             matches!(
-                jwks::verify_id_token(&row.id_token, &self.cfg.client_id, current_unix, &[]),
+                jwks::verify_id_token(&row.id_token, &self.cfg.client_id, verify_now, &[]),
                 Ok(claims) if claims.sub == row.sub
             )
         }
@@ -430,8 +433,8 @@ impl AccountGate {
                 .is_some_and(|p| p.session_id == session_id_thread)
             {
                 g.pending = None;
+                g.last_error = result.err();
             }
-            g.last_error = result.err();
         });
 
         Ok(LoginStart {

@@ -79,8 +79,9 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path)
         .map_err(|e| format!("couldn't open account database: {e}"))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS account_state (
              id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -228,6 +229,10 @@ pub fn save_account(
     let proof_blob = serde_json::to_vec(&proof)
         .ok()
         .and_then(|bytes| dpapi::protect(&bytes));
+    #[cfg(windows)]
+    if proof_blob.is_none() {
+        return Err("failed to seal account proof with DPAPI".to_string());
+    }
 
     conn.execute(
         "INSERT INTO account_state (

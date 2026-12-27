@@ -92,11 +92,15 @@
     host: null,
     shadow: null,
     pollTimer: null,
+    pollFailures: 0,
     settingsEl: null,
     lastAuthUrl: null,
     themeObserver: null,
     fadingOut: false,
     modalVisible: false,
+    suspended: false,
+    lastRenderKey: "",
+    lastPending: false,
     previousActive: null,
   };
 
@@ -113,7 +117,10 @@
 
   async function apiFetch(path, opts) {
     const url = state.cfg.apiBase.replace(/\/+$/, "") + path;
-    const res = await fetch(url, Object.assign({ credentials: "same-origin" }, opts, { headers: headers(opts && opts.headers) }));
+    const res = await fetch(
+      url,
+      Object.assign({ credentials: "same-origin" }, opts, { headers: headers(opts && opts.headers) })
+    );
     const text = await res.text();
     let json = null;
     try {
@@ -126,8 +133,11 @@
   }
 
   function setStatus(s) {
-    const prevBlocked = state.status ? state.status.blocked : false;
+    const prevBlocked = state.status ? Boolean(state.status.blocked) : false;
     state.status = s;
+    if (!s || !s.blocked) {
+      state.suspended = false;
+    }
     if (typeof state.cfg.onStatusChange === "function") {
       try {
         state.cfg.onStatusChange(s);
@@ -145,11 +155,22 @@
 
   function startPolling() {
     if (state.pollTimer) return;
+    state.pollFailures = 0;
     state.pollTimer = setInterval(async () => {
       try {
         const s = await apiFetch("/poll", { method: "GET" });
+        state.pollFailures = 0;
         if (s) setStatus(s);
-      } catch (_) {}
+      } catch (_) {
+        state.pollFailures += 1;
+        if (state.pollFailures >= 5 && state.status) {
+          setStatus(
+            Object.assign({}, state.status, {
+              login_error: "Lost connection to the app while waiting for sign-in. Please retry.",
+            })
+          );
+        }
+      }
     }, 1000);
   }
 
@@ -158,6 +179,7 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
+    state.pollFailures = 0;
   }
 
   async function refresh() {
@@ -176,9 +198,16 @@
       if (res && res.auth_url) state.lastAuthUrl = res.auth_url;
       await refresh();
     } catch (err) {
-      if (state.status) {
-        setStatus(Object.assign({}, state.status, { login_error: err.message || String(err), login_pending: false }));
-      }
+      const msg = (err && err.message) || String(err);
+      const base = state.status || {
+        state: "account_required",
+        blocked: true,
+        days_used: 30,
+        days_remaining: 0,
+        grace_days: 30,
+        display_name: "this app",
+      };
+      setStatus(Object.assign({}, base, { login_error: msg, login_pending: false }));
     }
   }
 
@@ -196,6 +225,12 @@
       if (s) setStatus(s);
       else await refresh();
     } catch (_) {}
+  }
+
+  function suspendForLicense(active) {
+    state.suspended = Boolean(active);
+    state.lastRenderKey = "";
+    renderModal(true);
   }
 
   function ensureHost() {
@@ -219,7 +254,7 @@
   }
 
   function onKeyDown(e) {
-    if (!state.modalVisible || !state.shadow) return;
+    if (!state.modalVisible || state.suspended || !state.shadow) return;
     if (e.key === "Escape" && state.status && state.status.blocked) {
       e.preventDefault();
       e.stopPropagation();
@@ -253,10 +288,14 @@
 
     const shouldShow = Boolean(s.blocked);
     if (!shouldShow) {
+      state.lastRenderKey = "";
+      state.lastPending = false;
       if (state.modalVisible && state.host && !state.fadingOut) {
         state.fadingOut = true;
         const overlay = state.shadow && state.shadow.querySelector(".lw-overlay");
-        if (overlay) overlay.classList.add("lw-fade-out");
+        if (overlay) {
+          overlay.classList.add("lw-fade-out");
+        }
         setTimeout(() => {
           state.modalVisible = false;
           state.fadingOut = false;
@@ -267,8 +306,29 @@
             try { state.previousActive.focus(); } catch (_) {}
           }
           state.previousActive = null;
-        }, 220);
+        }, overlay ? 220 : 0);
       }
+      return;
+    }
+
+    const themeName = detectTheme();
+    const t = THEMES[themeName] || THEMES.dark;
+    const accent =
+      themeName === "light"
+        ? s.accent_hex || "#2563eb"
+        : s.accent_dark_hex || s.accent_hex || "#3b82f6";
+    const renderKey = [
+      shouldShow ? "1" : "0",
+      state.suspended ? "1" : "0",
+      s.login_pending ? "1" : "0",
+      s.login_error || "",
+      themeName,
+      s.display_name || "",
+      accent,
+      s.supports_license_key ? "1" : "0",
+    ].join("|");
+
+    if (state.modalVisible && renderKey === state.lastRenderKey) {
       return;
     }
 
@@ -279,20 +339,69 @@
       state.fadingOut = false;
       document.addEventListener("keydown", onKeyDown, true);
     }
-    state.host.style.pointerEvents = "auto";
 
-    const themeName = detectTheme();
-    const t = THEMES[themeName] || THEMES.dark;
-    const accent = themeName === "light" ? (s.accent_hex || "#2563eb") : (s.accent_dark_hex || s.accent_hex || "#3b82f6");
+    const pendingToggled = state.lastPending !== Boolean(s.login_pending);
+    state.lastRenderKey = renderKey;
+    state.lastPending = Boolean(s.login_pending);
+
     const appName = escapeHtml(s.display_name || "this app");
+
+    // Non-blocking slim top banner while the user enters a license key in the host app's modal.
+    if (state.suspended) {
+      state.host.style.pointerEvents = "none";
+      state.shadow.innerHTML = `
+        <style>
+          :host { all: initial; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+          .lw-banner {
+            position: fixed;
+            top: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 8px 14px;
+            border-radius: 999px;
+            background: ${t.bg};
+            color: ${t.text};
+            border: 1px solid ${t.border};
+            box-shadow: 0 12px 32px rgba(0,0,0,0.35);
+            font-size: 13px;
+            pointer-events: auto;
+          }
+          .lw-banner button {
+            appearance: none;
+            border: 0;
+            border-radius: 999px;
+            padding: 5px 12px;
+            background: ${accent};
+            color: ${t.btnText};
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+          }
+          .lw-banner button:hover { filter: brightness(1.08); }
+        </style>
+        <div class="lw-banner" role="status">
+          <span>Entering license key…</span>
+          <button type="button" class="lw-resume-btn">Back to Free Account Sign-In</button>
+        </div>
+      `;
+      const resumeBtn = state.shadow.querySelector(".lw-resume-btn");
+      if (resumeBtn) resumeBtn.addEventListener("click", () => suspendForLicense(false));
+      return;
+    }
+
+    state.host.style.pointerEvents = "auto";
 
     const errorHtml = s.login_error
       ? `<div class="lw-error" role="alert">${escapeHtml(s.login_error)}</div>`
       : "";
 
-    const licenseHtml = s.supports_license_key && typeof state.cfg.onOpenLicense === "function"
-      ? `<button type="button" class="lw-link lw-license-btn">Already have a license key?</button>`
-      : "";
+    const licenseHtml =
+      s.supports_license_key && typeof state.cfg.onOpenLicense === "function"
+        ? `<button type="button" class="lw-link lw-license-btn">Already have a license key?</button>`
+        : "";
 
     const bodyControls = s.login_pending
       ? `
@@ -472,11 +581,12 @@
     const licBtn = state.shadow.querySelector(".lw-license-btn");
     if (licBtn) {
       licBtn.addEventListener("click", () => {
+        suspendForLicense(true);
         if (typeof state.cfg.onOpenLicense === "function") state.cfg.onOpenLicense();
       });
     }
 
-    if (!prevBlocked) {
+    if (!prevBlocked || pendingToggled) {
       const first = getFocusable(state.shadow)[0];
       if (first) first.focus();
     }
@@ -496,14 +606,17 @@
     }
     const themeName = detectTheme();
     const t = THEMES[themeName] || THEMES.dark;
-    const accent = themeName === "light" ? (s.accent_hex || "#2563eb") : (s.accent_dark_hex || s.accent_hex || "#3b82f6");
+    const accent =
+      themeName === "light"
+        ? s.accent_hex || "#2563eb"
+        : s.accent_dark_hex || s.accent_hex || "#3b82f6";
 
     let label = "";
     let actionHtml = "";
     if (s.state === "paid_bypass") {
       label = "Commercial / Plus license active";
     } else if (s.state === "signed_in" && s.account) {
-      const who = s.account.email || s.account.display_name || "Connections account";
+      const who = s.account.display_name || s.account.email || "Connections account";
       label = "Signed in as " + who;
       actionHtml = `<button type="button" class="lw-row-btn lw-row-signout">Sign out</button>`;
     } else if (s.login_pending) {
@@ -511,7 +624,10 @@
       actionHtml = `<button type="button" class="lw-row-btn lw-row-cancel">Cancel</button>`;
     } else {
       const days = typeof s.days_remaining === "number" ? s.days_remaining : 0;
-      label = days > 0 ? "Free preview — " + days + " day" + (days === 1 ? "" : "s") + " left" : "Free account required";
+      label =
+        days > 0
+          ? "Free preview — " + days + " day" + (days === 1 ? "" : "s") + " left"
+          : "Free account required";
       actionHtml = `<button type="button" class="lw-row-btn lw-row-signin">Sign in (Free)</button>`;
     }
 
@@ -601,6 +717,7 @@
     init,
     refresh,
     renderSettingsRow,
+    suspendForLicense,
     startLogin,
     cancelLogin,
     signOut,

@@ -244,6 +244,19 @@ fn find_matching_key<'a>(jwks: &'a [Jwk], kid: Option<&str>) -> Option<&'a Jwk> 
     }
 }
 
+fn decode_rsa_params(jwk: &Jwk) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mod_raw = b64url_decode(&jwk.n).ok()?;
+    let exp_raw = b64url_decode(&jwk.e).ok()?;
+    let mod_start = mod_raw.iter().position(|&b| b != 0)?;
+    let exp_start = exp_raw.iter().position(|&b| b != 0)?;
+    let modulus = mod_raw[mod_start..].to_vec();
+    let exponent = exp_raw[exp_start..].to_vec();
+    if modulus.is_empty() || modulus.len() > 1024 || exponent.is_empty() || exponent.len() > 16 {
+        return None;
+    }
+    Some((modulus, exponent))
+}
+
 #[cfg(windows)]
 fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> bool {
     use windows::Win32::Security::Cryptography::{
@@ -254,13 +267,10 @@ fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> boo
         BCryptOpenAlgorithmProvider, BCryptVerifySignature,
     };
 
-    let Ok(modulus) = b64url_decode(&jwk.n) else {
+    let Some((modulus, exponent)) = decode_rsa_params(jwk) else {
         return false;
     };
-    let Ok(exponent) = b64url_decode(&jwk.e) else {
-        return false;
-    };
-    if modulus.is_empty() || exponent.is_empty() || signature.is_empty() {
+    if signature.is_empty() || signature.len() > modulus.len() {
         return false;
     }
 
@@ -339,28 +349,210 @@ fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> boo
 
 #[cfg(not(windows))]
 fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> bool {
-    use rsa::BigUint;
-    use rsa::pkcs1v15::Pkcs1v15Sign;
-    use rsa::RsaPublicKey;
+    verify_rs256_pure_rust(jwk, sha256_digest, signature)
+}
 
-    let Ok(modulus) = b64url_decode(&jwk.n) else {
+/// Zero-dependency pure-Rust RS256 public-key verifier (PKCS#1 v1.5 + SHA-256 DigestInfo).
+/// Used on non-Windows targets (eliminating `rsa` 0.9 / `RUSTSEC-2023-0071`) and cross-tested
+/// against Windows CNG RSA-2048 signatures in `tests`.
+#[cfg(any(not(windows), test))]
+fn verify_rs256_pure_rust(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> bool {
+    const SHA256_DER_PREFIX: &[u8] = &[
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+    let Some((modulus, exponent)) = decode_rsa_params(jwk) else {
         return false;
     };
-    let Ok(exponent) = b64url_decode(&jwk.e) else {
+    let k = modulus.len();
+    if sha256_digest.len() != 32 || signature.len() != k || k < 11 + SHA256_DER_PREFIX.len() + 32 {
         return false;
-    };
-    let n = BigUint::from_bytes_be(&modulus);
-    let e = BigUint::from_bytes_be(&exponent);
-    let Ok(pub_key) = RsaPublicKey::new(n, e) else {
+    }
+    let m = BigNat::from_be_bytes(&modulus);
+    let s = BigNat::from_be_bytes(signature);
+    if s.cmp(&m) != std::cmp::Ordering::Less {
         return false;
-    };
-    pub_key
-        .verify(
-            Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
-            sha256_digest,
-            signature,
-        )
-        .is_ok()
+    }
+    let em_nat = BigNat::mod_pow(&s, &exponent, &m);
+    let em = em_nat.to_be_bytes_padded(k);
+
+    let sep = k - 32 - SHA256_DER_PREFIX.len() - 1;
+    if em[0] != 0x00 || em[1] != 0x01 || sep < 10 || em[sep] != 0x00 {
+        return false;
+    }
+    if !em[2..sep].iter().all(|&b| b == 0xFF) {
+        return false;
+    }
+    let prefix_start = sep + 1;
+    let digest_start = prefix_start + SHA256_DER_PREFIX.len();
+    em[prefix_start..digest_start] == *SHA256_DER_PREFIX && em[digest_start..] == *sha256_digest
+}
+
+/// Minimal little-endian `u32` limb big-integer for public-key RSA `sig^e mod n` only.
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigNat(Vec<u32>);
+
+#[cfg(any(not(windows), test))]
+impl BigNat {
+    fn from_be_bytes(bytes: &[u8]) -> Self {
+        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(4));
+        let mut i = bytes.len();
+        while i > 0 {
+            let start = i.saturating_sub(4);
+            let mut word = 0u32;
+            for &b in &bytes[start..i] {
+                word = (word << 8) | u32::from(b);
+            }
+            limbs.push(word);
+            i = start;
+        }
+        let mut n = Self(limbs);
+        n.trim();
+        n
+    }
+
+    fn to_be_bytes_padded(&self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut pos = len;
+        for &word in &self.0 {
+            for shift in [0, 8, 16, 24] {
+                if pos == 0 {
+                    return out;
+                }
+                pos -= 1;
+                out[pos] = ((word >> shift) & 0xFF) as u8;
+            }
+        }
+        out
+    }
+
+    fn trim(&mut self) {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.0.len() != other.0.len() {
+            return self.0.len().cmp(&other.0.len());
+        }
+        for i in (0..self.0.len()).rev() {
+            if self.0[i] != other.0[i] {
+                return self.0[i].cmp(&other.0[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn sub_in_place(&mut self, rhs: &Self) {
+        let mut borrow = 0u64;
+        for i in 0..self.0.len() {
+            let a = u64::from(self.0[i]);
+            let b = u64::from(rhs.0.get(i).copied().unwrap_or(0));
+            let diff = a.wrapping_sub(b).wrapping_sub(borrow);
+            self.0[i] = diff as u32;
+            borrow = (diff >> 63) & 1;
+        }
+        self.trim();
+    }
+
+    fn add_in_place(&mut self, rhs: &Self) {
+        let n = self.0.len().max(rhs.0.len());
+        self.0.resize(n, 0);
+        let mut carry = 0u64;
+        for i in 0..n {
+            let sum = u64::from(self.0[i])
+                + u64::from(rhs.0.get(i).copied().unwrap_or(0))
+                + carry;
+            self.0[i] = sum as u32;
+            carry = sum >> 32;
+        }
+        if carry != 0 {
+            self.0.push(carry as u32);
+        }
+    }
+
+    fn mul_rem(a: &Self, b: &Self, modulus: &Self) -> Self {
+        let mut prod = vec![0u32; a.0.len() + b.0.len()];
+        for i in 0..a.0.len() {
+            let ai = u64::from(a.0[i]);
+            let mut carry = 0u64;
+            for j in 0..b.0.len() {
+                let cur = u64::from(prod[i + j]) + ai * u64::from(b.0[j]) + carry;
+                prod[i + j] = cur as u32;
+                carry = cur >> 32;
+            }
+            prod[i + b.0.len()] = carry as u32;
+        }
+        let mut p = Self(prod);
+        p.trim();
+        p.rem(modulus)
+    }
+
+    fn rem(&self, modulus: &Self) -> Self {
+        if self.cmp(modulus) == std::cmp::Ordering::Less {
+            return self.clone();
+        }
+        let mod_bits = modulus.bit_len();
+        let mut r = self.clone();
+        while r.cmp(modulus) != std::cmp::Ordering::Less {
+            let r_bits = r.bit_len();
+            let shift = r_bits.saturating_sub(mod_bits);
+            let mut sub = modulus.shl_bits(shift);
+            if r.cmp(&sub) == std::cmp::Ordering::Less {
+                sub = modulus.shl_bits(shift.saturating_sub(1));
+            }
+            r.sub_in_place(&sub);
+        }
+        r
+    }
+
+    fn bit_len(&self) -> usize {
+        let Some(&top) = self.0.last() else {
+            return 0;
+        };
+        (self.0.len() - 1) * 32 + (32 - top.leading_zeros() as usize)
+    }
+
+    fn shl_bits(&self, bits: usize) -> Self {
+        if self.0.is_empty() || bits == 0 {
+            return self.clone();
+        }
+        let word_shift = bits / 32;
+        let bit_shift = bits % 32;
+        let mut out = vec![0u32; self.0.len() + word_shift + 1];
+        let mut carry = 0u32;
+        for (i, &w) in self.0.iter().enumerate() {
+            out[i + word_shift] = (w << bit_shift) | carry;
+            carry = if bit_shift == 0 {
+                0
+            } else {
+                w >> (32 - bit_shift)
+            };
+        }
+        if carry != 0 {
+            out[self.0.len() + word_shift] = carry;
+        }
+        let mut n = Self(out);
+        n.trim();
+        n
+    }
+
+    fn mod_pow(base: &Self, exp_be: &[u8], modulus: &Self) -> Self {
+        let mut result = Self(vec![1]);
+        let mut b = base.rem(modulus);
+        for &byte in exp_be.iter().rev() {
+            for bit in 0..8 {
+                if (byte >> bit) & 1 == 1 {
+                    result = Self::mul_rem(&result, &b, modulus);
+                }
+                b = Self::mul_rem(&b, &b, modulus);
+            }
+        }
+        let _ = Self::add_in_place;
+        result
+    }
 }
 
 #[cfg(test)]
@@ -606,5 +798,21 @@ mod tests {
             verify_id_token_with_keys(&none_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
             Err(VerifyError::Invalid(_))
         ));
+
+        // 8. Cross-test pure-Rust RS256 verifier against the CNG-signed RSA-2048 JWT.
+        let segs: Vec<&str> = jwt.split('.').collect();
+        let signing_input = format!("{}.{}", segs[0], segs[1]);
+        let digest = Sha256::digest(signing_input.as_bytes());
+        let sig = b64url_decode(segs[2]).unwrap();
+        assert!(
+            verify_rs256_pure_rust(&key.jwk, &digest, &sig),
+            "pure-Rust RS256 verifier must accept CNG-signed RSA-2048 JWT"
+        );
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        assert!(
+            !verify_rs256_pure_rust(&key.jwk, &digest, &bad_sig),
+            "pure-Rust RS256 verifier must reject tampered signature"
+        );
     }
 }

@@ -38,6 +38,9 @@ unsafe fn dpapi_call(input: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows::core::PCWSTR;
 
     let cb_data = u32::try_from(input.len()).ok()?;
+    if input.is_empty() {
+        return None;
+    }
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: cb_data,
         pbData: input.as_ptr() as *mut u8,

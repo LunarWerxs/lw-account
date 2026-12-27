@@ -26,7 +26,7 @@ pub fn is_valid_https_url(url: &str) -> bool {
     };
     !rest.is_empty()
         && !rest.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        && !rest.contains('\\')
+        && !rest.contains(['\\', '"'])
 }
 
 /// Percent-encode a query or `application/x-www-form-urlencoded` value, preserving RFC 3986
