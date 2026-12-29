@@ -627,15 +627,22 @@
 
     let label = "";
     let actionHtml = "";
+    const deleteUrl =
+      s.delete_account_url || "https://myaccount.connections.icu/data-privacy#delete-account";
     if (s.state === "paid_bypass") {
       label = "Commercial / Plus license active";
     } else if (s.state === "signed_in" && s.account) {
       const who = s.account.display_name || s.account.email || "Connections account";
       label = "Signed in as " + who;
-      actionHtml = `<button type="button" class="lw-row-btn lw-row-signout">Sign out</button>`;
+      actionHtml =
+        `<a class="lw-row-link" href="${escapeHtml(deleteUrl)}" target="_blank" rel="noopener noreferrer">Delete account</a>` +
+        `<button type="button" class="lw-row-btn lw-row-signout">Sign out</button>`;
     } else if (s.login_pending) {
       label = "Finish signing in in your browser…";
       actionHtml = `<button type="button" class="lw-row-btn lw-row-cancel">Cancel</button>`;
+    } else if (s.state === "signed_out" || s.enforce_gate === false) {
+      label = "Optional free Connections account";
+      actionHtml = `<button type="button" class="lw-row-btn lw-row-signin">Sign in (Free)</button>`;
     } else {
       const days = typeof s.days_remaining === "number" ? s.days_remaining : 0;
       label =
@@ -679,6 +686,14 @@
           color: #ffffff;
         }
         .lw-row-btn:hover { filter: brightness(1.08); }
+        .lw-row-link {
+          color: ${t.muted};
+          font-size: 12px;
+          text-decoration: underline;
+          text-underline-offset: 2px;
+          flex: none;
+        }
+        .lw-row-link:hover { color: ${t.text}; }
       </style>
       <div class="lw-row">
         <span class="lw-row-label">${escapeHtml(label)}</span>
@@ -692,6 +707,77 @@
     if (signOutBtn) signOutBtn.addEventListener("click", signOut);
     const cancelBtn = el.shadowRoot.querySelector(".lw-row-cancel");
     if (cancelBtn) cancelBtn.addEventListener("click", cancelLogin);
+  }
+
+  function renderAboutSection(el, opts) {
+    if (!el) return;
+    if (!el.shadowRoot) {
+      el.attachShadow({ mode: "open" });
+    }
+    const statusAbout = state.status && state.status.about ? state.status.about : {};
+    const o = Object.assign({}, statusAbout, opts || {});
+    const themeName = detectTheme();
+    const t = THEMES[themeName] || THEMES.dark;
+    const appName = escapeHtml(o.app_name || (state.status && state.status.display_name) || "App");
+    const version = o.version ? "v" + escapeHtml(String(o.version).replace(/^v/i, "")) : "";
+    const companyName = escapeHtml(o.company_name || "LunarWerx LLC");
+    const companyUrl = escapeHtml(o.company_url || "https://lunarwerx.com");
+    const githubUrl = escapeHtml(o.github_url || "https://github.com/LunarWerxs");
+    const privacyUrl = escapeHtml(o.privacy_url || "https://lunarwerx.com/privacy");
+    const termsUrl = escapeHtml(o.terms_url || "https://lunarwerx.com/terms");
+    const discordUrl = escapeHtml(o.discord_url || "https://lunarwerx.com/discord");
+    const year = new Date().getFullYear();
+
+    el.shadowRoot.innerHTML = `
+      <style>
+        :host { display: block; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+        .lw-about {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 12px 14px;
+          border-radius: 10px;
+          background: ${t.pillBg};
+          border: 1px solid ${t.border};
+          color: ${t.text};
+          font-size: 13px;
+        }
+        .lw-about-head {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .lw-about-name { font-weight: 600; }
+        .lw-about-ver { color: ${t.muted}; font-size: 12px; }
+        .lw-about-links {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px 12px;
+          font-size: 12px;
+          color: ${t.muted};
+        }
+        .lw-about-links a {
+          color: ${t.text};
+          text-decoration: none;
+          border-bottom: 1px solid transparent;
+        }
+        .lw-about-links a:hover { border-bottom-color: currentColor; }
+      </style>
+      <div class="lw-about" data-slot="lw-about">
+        <div class="lw-about-head">
+          <span class="lw-about-name">${appName}</span>
+          ${version ? `<span class="lw-about-ver">${version}</span>` : ""}
+        </div>
+        <div class="lw-about-links">
+          <span>&copy; ${year} <a href="${companyUrl}" target="_blank" rel="noopener noreferrer">${companyName}</a></span>
+          <a href="${githubUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="${discordUrl}" target="_blank" rel="noopener noreferrer">Discord</a>
+          <a href="${privacyUrl}" target="_blank" rel="noopener noreferrer">Privacy</a>
+          <a href="${termsUrl}" target="_blank" rel="noopener noreferrer">Terms</a>
+        </div>
+      </div>
+    `;
   }
 
   function observeTheme() {
@@ -732,6 +818,7 @@
     init,
     refresh,
     renderSettingsRow,
+    renderAboutSection,
     suspendForLicense,
     startLogin,
     cancelLogin,

@@ -38,6 +38,64 @@ pub const JWKS_URL: &str = "https://accounts.connectionsapi.com/oauth/jwks";
 pub const DEFAULT_GRACE_DAYS: u32 = 30;
 pub const SECS_PER_DAY: i64 = 86_400;
 
+/// Canonical LunarWerx branding & legal URLs shared across desktop apps.
+pub const COMPANY_NAME: &str = "LunarWerx LLC";
+pub const COMPANY_URL: &str = "https://lunarwerx.com";
+pub const GITHUB_ORG_URL: &str = "https://github.com/LunarWerxs";
+pub const DISCORD_URL: &str = "https://lunarwerx.com/discord";
+pub const DEFAULT_PRIVACY_URL: &str = "https://lunarwerx.com/privacy";
+pub const DEFAULT_TERMS_URL: &str = "https://lunarwerx.com/terms";
+pub const DELETE_ACCOUNT_URL: &str = "https://myaccount.connections.icu/data-privacy#delete-account";
+
+/// Standardized About metadata exposed to desktop UIs via `/api/account/status`
+/// and rendered by `LwAccountGate.renderAboutSection(el)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AboutMeta {
+    pub app_name: String,
+    pub version: String,
+    pub company_name: String,
+    pub company_url: String,
+    pub github_url: String,
+    pub privacy_url: String,
+    pub terms_url: String,
+    pub discord_url: String,
+    pub delete_account_url: String,
+}
+
+impl AboutMeta {
+    /// Build About metadata with canonical LunarWerx LLC defaults.
+    /// Pass a public GitHub repo URL via [`AboutMeta::with_github_url`];
+    /// private repos keep the default LunarWerx GitHub org URL.
+    pub fn new(app_name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            app_name: app_name.into(),
+            version: version.into(),
+            company_name: COMPANY_NAME.to_string(),
+            company_url: COMPANY_URL.to_string(),
+            github_url: GITHUB_ORG_URL.to_string(),
+            privacy_url: DEFAULT_PRIVACY_URL.to_string(),
+            terms_url: DEFAULT_TERMS_URL.to_string(),
+            discord_url: DISCORD_URL.to_string(),
+            delete_account_url: DELETE_ACCOUNT_URL.to_string(),
+        }
+    }
+
+    pub fn with_github_url(mut self, url: impl Into<String>) -> Self {
+        self.github_url = url.into();
+        self
+    }
+
+    pub fn with_privacy_url(mut self, url: impl Into<String>) -> Self {
+        self.privacy_url = url.into();
+        self
+    }
+
+    pub fn with_terms_url(mut self, url: impl Into<String>) -> Self {
+        self.terms_url = url.into();
+        self
+    }
+}
+
 /// Forward-only QA simulation environment variable (`u32`). Can advance effective elapsed
 /// days for testing Day 30+ UI, and can never reduce elapsed days or bypass blocking.
 pub const SIMULATE_DAYS_ENV: &str = "LW_ACCOUNT_SIMULATE_DAYS";
@@ -60,8 +118,13 @@ pub struct AppConfig {
     pub accent_dark_hex: String,
     pub db_location: DbLocation,
     pub grace_days: u32,
+    /// When `true` (default), requires a free account after `grace_days`.
+    /// Set to `false` for free-forever tools that offer optional guest-first sign-in.
+    pub enforce_gate: bool,
     pub client_id: String,
     pub supports_license_key: bool,
+    /// Optional About metadata returned in `AccountStatus::about`.
+    pub about: Option<AboutMeta>,
 }
 
 impl AppConfig {
@@ -73,8 +136,10 @@ impl AppConfig {
             accent_dark_hex: "#3b82f6".to_string(),
             db_location: DbLocation::Shared,
             grace_days: DEFAULT_GRACE_DAYS,
+            enforce_gate: true,
             client_id: DEFAULT_CLIENT_ID.to_string(),
             supports_license_key: false,
+            about: None,
         }
     }
 }
@@ -92,9 +157,10 @@ pub struct AccountInfo {
 /// JSON payload returned by `GET /api/account/status` and `GET /api/account/poll`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountStatus {
-    /// `"paid_bypass"` | `"signed_in"` | `"trial"` | `"account_required"`
+    /// `"paid_bypass"` | `"signed_in"` | `"trial"` | `"account_required"` | `"signed_out"`
     pub state: String,
     pub blocked: bool,
+    pub enforce_gate: bool,
     pub days_used: u32,
     pub days_remaining: u32,
     pub grace_days: u32,
@@ -106,6 +172,9 @@ pub struct AccountStatus {
     pub display_name: String,
     pub accent_hex: String,
     pub accent_dark_hex: String,
+    pub delete_account_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<AboutMeta>,
 }
 
 /// JSON payload returned by `POST /api/account/start`.
@@ -264,6 +333,8 @@ impl AccountGate {
             ("paid_bypass".to_string(), false)
         } else if account.is_some() {
             ("signed_in".to_string(), false)
+        } else if !self.cfg.enforce_gate {
+            ("signed_out".to_string(), false)
         } else if days_used >= grace_days {
             ("account_required".to_string(), true)
         } else {
@@ -273,6 +344,7 @@ impl AccountGate {
         AccountStatus {
             state,
             blocked,
+            enforce_gate: self.cfg.enforce_gate,
             days_used,
             days_remaining,
             grace_days,
@@ -284,6 +356,8 @@ impl AccountGate {
             display_name: self.cfg.display_name.clone(),
             accent_hex: self.cfg.accent_hex.clone(),
             accent_dark_hex: self.cfg.accent_dark_hex.clone(),
+            delete_account_url: DELETE_ACCOUNT_URL.to_string(),
+            about: self.cfg.about.clone(),
         }
     }
 
@@ -658,9 +732,34 @@ mod tests {
     }
 
     #[test]
+    fn optional_mode_never_blocks_and_about_meta_has_defaults() {
+        let db_path = temp_db_path("optional_mode");
+        let mut cfg = test_cfg("free_tool", db_path.clone());
+        cfg.enforce_gate = false;
+        cfg.about = Some(AboutMeta::new("Free Tool", "1.2.3"));
+        let gate = AccountGate::new(cfg).unwrap();
+        let start = gate.status(false).first_run_unix;
+
+        let s = gate.status_at(false, start + 365 * SECS_PER_DAY, None);
+        assert!(!s.blocked);
+        assert!(!s.enforce_gate);
+        assert_eq!(s.state, "signed_out");
+        assert_eq!(s.delete_account_url, DELETE_ACCOUNT_URL);
+        let about = s.about.expect("about metadata present");
+        assert_eq!(about.company_name, "LunarWerx LLC");
+        assert_eq!(about.company_url, "https://lunarwerx.com");
+        assert_eq!(about.github_url, "https://github.com/LunarWerxs");
+        assert_eq!(about.discord_url, "https://lunarwerx.com/discord");
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
     fn ui_gate_js_is_embedded() {
         assert!(ui::GATE_JS.contains("LwAccountGate"));
         assert!(ui::GATE_JS.contains("attachShadow"));
         assert!(ui::GATE_JS.contains("Get Free Account / Sign In"));
+        assert!(ui::GATE_JS.contains("renderAboutSection"));
+        assert!(ui::GATE_JS.contains("https://lunarwerx.com"));
     }
 }
