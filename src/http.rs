@@ -24,9 +24,7 @@ pub fn is_valid_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    !rest.is_empty()
-        && !rest.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        && !rest.contains(['\\', '"'])
+    !rest.is_empty() && !rest.bytes().any(|b| b <= 0x20 || b == 0x7f) && !rest.contains(['\\', '"'])
 }
 
 /// Percent-encode a query or `application/x-www-form-urlencoded` value, preserving RFC 3986
@@ -152,7 +150,7 @@ pub fn request(
         }
     }
 
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(max_resp.min(64 * 1024).saturating_add(16));
     let cap = max_resp.saturating_add(16);
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.by_ref().take(cap as u64).read_to_end(&mut raw);
@@ -165,11 +163,10 @@ pub fn request(
     let sep = raw.iter().rposition(|&b| b == b'\n')?;
     let code_str = std::str::from_utf8(&raw[sep + 1..]).ok()?.trim();
     let status: u16 = code_str.parse().ok()?;
-    let body_bytes = if sep > max_resp {
-        Vec::new()
-    } else {
-        raw[..sep].to_vec()
-    };
+    if sep > max_resp {
+        return None;
+    }
+    let body_bytes = raw[..sep].to_vec();
 
     Some(Resp {
         status,

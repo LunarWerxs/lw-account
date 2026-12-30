@@ -4,7 +4,6 @@
 //! offline verification requires zero network calls. During online login, if a token carries
 //! an unknown `kid` (key rotation), callers fetch live TLS JWKS via [`fetch_live_jwks`].
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -73,11 +72,92 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
-/// Decode unpadded or padded URL-safe base64.
+/// Decode strict RFC 4648 URL-safe base64 (unpadded or canonically padded).
 pub fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(s.trim_end_matches('='))
-        .map_err(|_| "invalid base64url encoding".to_string())
+    const INVALID: u8 = 0xff;
+    const DECODE_TABLE: [u8; 256] = {
+        let mut t = [INVALID; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i;
+            t[(b'a' + i) as usize] = 26 + i;
+            i += 1;
+        }
+        let mut d = 0u8;
+        while d < 10 {
+            t[(b'0' + d) as usize] = 52 + d;
+            d += 1;
+        }
+        t[b'-' as usize] = 62;
+        t[b'_' as usize] = 63;
+        t
+    };
+
+    let err = || "invalid base64url encoding".to_string();
+    let bytes = s.as_bytes();
+    let data = if let Some(rest) = bytes.strip_suffix(b"==") {
+        if rest.len() % 4 != 2 {
+            return Err(err());
+        }
+        rest
+    } else if let Some(rest) = bytes.strip_suffix(b"=") {
+        if rest.len() % 4 != 3 {
+            return Err(err());
+        }
+        rest
+    } else {
+        if bytes.len() % 4 == 1 {
+            return Err(err());
+        }
+        bytes
+    };
+
+    let out_len = (data.len() / 4) * 3
+        + match data.len() % 4 {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => return Err(err()),
+        };
+    let mut out = Vec::with_capacity(out_len);
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        let v0 = DECODE_TABLE[c[0] as usize];
+        let v1 = DECODE_TABLE[c[1] as usize];
+        let v2 = DECODE_TABLE[c[2] as usize];
+        let v3 = DECODE_TABLE[c[3] as usize];
+        if (v0 | v1 | v2 | v3) & 0xc0 != 0 {
+            return Err(err());
+        }
+        let n =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    match chunks.remainder() {
+        [a, b] => {
+            let v0 = DECODE_TABLE[*a as usize];
+            let v1 = DECODE_TABLE[*b as usize];
+            if (v0 | v1) & 0xc0 != 0 || (v1 & 0x0f) != 0 {
+                return Err(err());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        }
+        [a, b, c] => {
+            let v0 = DECODE_TABLE[*a as usize];
+            let v1 = DECODE_TABLE[*b as usize];
+            let v2 = DECODE_TABLE[*c as usize];
+            if (v0 | v1 | v2) & 0xc0 != 0 || (v2 & 0x03) != 0 {
+                return Err(err());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        [] => {}
+        _ => return Err(err()),
+    }
+    Ok(out)
 }
 
 /// Fetch live JWKS from `https://accounts.connectionsapi.com/oauth/jwks`.
@@ -85,7 +165,10 @@ pub fn fetch_live_jwks() -> Result<Vec<Jwk>, String> {
     let resp = http::request("GET", JWKS_URL, None, &[], 15, 128 * 1024)
         .ok_or_else(|| "couldn't reach signing keys endpoint".to_string())?;
     if resp.status != 200 {
-        return Err(format!("signing keys request failed (HTTP {})", resp.status));
+        return Err(format!(
+            "signing keys request failed (HTTP {})",
+            resp.status
+        ));
     }
     let json: serde_json::Value = serde_json::from_slice(&resp.body)
         .map_err(|_| "unreadable signing keys reply".to_string())?;
@@ -180,13 +263,15 @@ pub fn verify_id_token_with_keys(
 
     let aud_ok = match payload.get("aud") {
         Some(serde_json::Value::String(s)) => s == expected_client_id,
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .any(|v| v.as_str() == Some(expected_client_id)),
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().any(|v| v.as_str() == Some(expected_client_id))
+        }
         _ => false,
     };
     if !aud_ok {
-        return Err(VerifyError::Invalid("JWT aud does not match client_id".to_string()));
+        return Err(VerifyError::Invalid(
+            "JWT aud does not match client_id".to_string(),
+        ));
     }
 
     let sub = payload
@@ -202,7 +287,9 @@ pub fn verify_id_token_with_keys(
     let iat = payload.get("iat").and_then(serde_json::Value::as_i64);
     if let Some(iat_val) = iat {
         if iat_val <= 0 || iat_val > now_unix.saturating_add(IAT_SKEW_SECS) {
-            return Err(VerifyError::Invalid("JWT iat claim is out of range".to_string()));
+            return Err(VerifyError::Invalid(
+                "JWT iat claim is out of range".to_string(),
+            ));
         }
     }
 
@@ -214,7 +301,11 @@ pub fn verify_id_token_with_keys(
     let name = payload
         .get("name")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| payload.get("given_name").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            payload
+                .get("given_name")
+                .and_then(serde_json::Value::as_str)
+        })
         .unwrap_or_default()
         .to_string();
     let picture = payload
@@ -319,6 +410,7 @@ fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> boo
         )
     };
     if imported.is_err() {
+        // SAFETY: `alg_handle` was opened by `BCryptOpenAlgorithmProvider` and is closed once on this error path.
         unsafe {
             let _ = BCryptCloseAlgorithmProvider(alg_handle, 0);
         }
@@ -340,6 +432,7 @@ fn verify_rs256_digest(jwk: &Jwk, sha256_digest: &[u8], signature: &[u8]) -> boo
         .is_ok()
     };
 
+    // SAFETY: `key_handle` and `alg_handle` are valid open CNG handles owned by this function and closed once here.
     unsafe {
         let _ = BCryptDestroyKey(key_handle);
         let _ = BCryptCloseAlgorithmProvider(alg_handle, 0);
@@ -462,9 +555,7 @@ impl BigNat {
         self.0.resize(n, 0);
         let mut carry = 0u64;
         for i in 0..n {
-            let sum = u64::from(self.0[i])
-                + u64::from(rhs.0.get(i).copied().unwrap_or(0))
-                + carry;
+            let sum = u64::from(self.0[i]) + u64::from(rhs.0.get(i).copied().unwrap_or(0)) + carry;
             self.0[i] = sum as u32;
             carry = sum >> 32;
         }
@@ -558,8 +649,6 @@ impl BigNat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[cfg(windows)]
     struct TestRsaKey {
@@ -621,8 +710,8 @@ mod tests {
                 unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const BCRYPT_RSAKEY_BLOB) };
             let exp_end = hdr_size + hdr.cbPublicExp as usize;
             let mod_end = exp_end + hdr.cbModulus as usize;
-            let e = URL_SAFE_NO_PAD.encode(&buf[hdr_size..exp_end]);
-            let n = URL_SAFE_NO_PAD.encode(&buf[exp_end..mod_end]);
+            let e = crate::oauth::b64url(&buf[hdr_size..exp_end]);
+            let n = crate::oauth::b64url(&buf[exp_end..mod_end]);
             Self {
                 jwk: Jwk {
                     kid: kid.to_string(),
@@ -642,8 +731,8 @@ mod tests {
                 BCryptSignHash,
             };
 
-            let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap());
-            let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+            let h = crate::oauth::b64url(&serde_json::to_vec(header).unwrap());
+            let p = crate::oauth::b64url(&serde_json::to_vec(payload).unwrap());
             let input = format!("{h}.{p}");
             let digest = Sha256::digest(input.as_bytes());
             let pad = BCRYPT_PKCS1_PADDING_INFO {
@@ -673,7 +762,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            let s = URL_SAFE_NO_PAD.encode(&sig);
+            let s = crate::oauth::b64url(&sig);
             format!("{h}.{p}.{s}")
         }
     }
@@ -688,6 +777,51 @@ mod tests {
                 let _ = BCryptDestroyKey(self.key_handle);
                 let _ = BCryptCloseAlgorithmProvider(self.alg_handle, 0);
             }
+        }
+    }
+
+    #[test]
+    fn b64url_decode_strict_padding_and_invalid_chars() {
+        // Empty and RFC 4648 vectors (unpadded and canonically padded).
+        assert_eq!(b64url_decode("").unwrap(), b"");
+        assert_eq!(b64url_decode("Zg").unwrap(), b"f");
+        assert_eq!(b64url_decode("Zg==").unwrap(), b"f");
+        assert_eq!(b64url_decode("Zm8").unwrap(), b"fo");
+        assert_eq!(b64url_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(b64url_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(b64url_decode("Zm9vYg").unwrap(), b"foob");
+        assert_eq!(b64url_decode("Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(b64url_decode("Zm9vYmE").unwrap(), b"fooba");
+        assert_eq!(b64url_decode("Zm9vYmE=").unwrap(), b"fooba");
+        assert_eq!(b64url_decode("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(b64url_decode("-__-").unwrap(), &[0xfb, 0xff, 0xfe]);
+
+        // Round-trip every length 0..=35.
+        for len in 0..=35usize {
+            let input: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let enc = crate::oauth::b64url(&input);
+            assert_eq!(b64url_decode(&enc).unwrap(), input);
+        }
+
+        // Reject standard alphabet, whitespace, bad lengths, malformed padding, non-zero tail bits.
+        for bad in [
+            "+__/",  // standard base64 chars rejected
+            "Zg =",  // whitespace
+            "Zg\n",  // newline
+            "Z",     // len % 4 == 1
+            "=",     // lone padding
+            "Z=",    // invalid padding
+            "Z===",  // invalid padding
+            "Zg=",   // missing second '='
+            "Zg===", // extra '='
+            "Zm8==", // extra '='
+            "Zm9v=", // unnecessary '='
+            "Zm=v",  // interior '='
+            "Zh",    // non-canonical leftover bits (0x0f != 0)
+            "Zm9",   // non-canonical leftover bits (0x03 != 0)
+            "éééé",  // non-ASCII
+        ] {
+            assert!(b64url_decode(bad).is_err(), "expected error for {bad:?}");
         }
     }
 
@@ -729,14 +863,15 @@ mod tests {
 
         // 2. Tampered payload rejected.
         let mut parts: Vec<String> = jwt.split('.').map(str::to_string).collect();
-        let tampered_payload = URL_SAFE_NO_PAD.encode(
+        let tampered_payload = crate::oauth::b64url(
             serde_json::to_vec(&serde_json::json!({
                 "iss": ISSUER,
                 "aud": client_id,
                 "sub": "usr_ADMIN",
                 "iat": now - 60
             }))
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         );
         parts[1] = tampered_payload;
         let tampered = parts.join(".");

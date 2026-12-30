@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::{AUTHORIZE_URL, REVOKE_URL, TOKEN_URL, http};
@@ -54,9 +53,39 @@ pub fn random_bytes(n: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// URL-safe base64 without padding.
+/// URL-safe base64 without padding (RFC 4648 §5).
 pub fn b64url(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let out_len = (bytes.len() / 3) * 4
+        + match bytes.len() % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+    let mut out = Vec::with_capacity(out_len);
+    let mut chunks = bytes.chunks_exact(3);
+    for c in &mut chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(n & 0x3f) as usize]);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+        }
+        _ => {}
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Mint a PKCE `(code_verifier, code_challenge)` pair (S256).
@@ -168,20 +197,33 @@ fn handle_conn(
     deadline: Instant,
 ) -> Option<Result<String, String>> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
     loop {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        match stream.read(&mut chunk) {
+        let avail = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(buf.len());
+        if avail == 0 {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(5))));
+        let to_read = chunk.len().min(avail);
+        match stream.read(&mut chunk[..to_read]) {
             Ok(0) => break,
             Ok(n) => {
+                let prev_len = buf.len();
+                let saw_nl = chunk[..n].contains(&b'\n');
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n")
-                    || buf.len() >= MAX_CALLBACK_REQUEST_BYTES
+                if saw_nl
+                    && buf[prev_len.saturating_sub(3)..]
+                        .windows(4)
+                        .any(|w| w == b"\r\n\r\n")
                 {
+                    break;
+                }
+                if buf.len() >= MAX_CALLBACK_REQUEST_BYTES {
                     break;
                 }
             }
@@ -226,7 +268,7 @@ fn handle_conn(
                 "No authorization code was received. Please try again.",
             );
             Some(Err(
-                "the sign-in response carried no authorization code".to_string(),
+                "the sign-in response carried no authorization code".to_string()
             ))
         }
     }
@@ -307,7 +349,10 @@ pub fn parse_tokens(body: &[u8]) -> Result<Tokens, String> {
 
 fn token_error(status: u16, body: &[u8]) -> String {
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-        if let Some(d) = json.get("error_description").and_then(serde_json::Value::as_str) {
+        if let Some(d) = json
+            .get("error_description")
+            .and_then(serde_json::Value::as_str)
+        {
             return d.to_string();
         }
         if let Some(e) = json.get("error").and_then(serde_json::Value::as_str) {
@@ -379,6 +424,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn b64url_matches_rfc4648_vectors() {
+        assert_eq!(b64url(b""), "");
+        assert_eq!(b64url(b"f"), "Zg");
+        assert_eq!(b64url(b"fo"), "Zm8");
+        assert_eq!(b64url(b"foo"), "Zm9v");
+        assert_eq!(b64url(b"foob"), "Zm9vYg");
+        assert_eq!(b64url(b"fooba"), "Zm9vYmE");
+        assert_eq!(b64url(b"foobar"), "Zm9vYmFy");
+        // Verify URL-safe alphabet ('-' and '_' instead of '+' and '/').
+        assert_eq!(b64url(&[0xfb, 0xff, 0xfe]), "-__-");
+    }
+
+    #[test]
     fn pkce_challenge_is_s256_of_verifier() {
         let (verifier, challenge) = pkce().expect("RNG available");
         assert_eq!(verifier.len(), 43);
@@ -429,10 +487,7 @@ mod tests {
             ),
             ("/oauth/callback?error=x", Callback::NotOurs),
             ("/oauth/callback?code=abc", Callback::NotOurs),
-            (
-                "/oauth/callback?code=abc&state=WRONG",
-                Callback::NotOurs,
-            ),
+            ("/oauth/callback?code=abc&state=WRONG", Callback::NotOurs),
             ("/favicon.ico", Callback::NotOurs),
             ("/", Callback::NotOurs),
         ];
@@ -457,7 +512,12 @@ mod tests {
             reply
         });
         let (mut stream, _) = listener.accept().unwrap();
-        let routed = handle_conn(&mut stream, "xyz", "TestApp", Instant::now() + Duration::from_secs(5));
+        let routed = handle_conn(
+            &mut stream,
+            "xyz",
+            "TestApp",
+            Instant::now() + Duration::from_secs(5),
+        );
         drop(stream);
         let reply = writer.join().unwrap();
         assert_eq!(routed, None);
@@ -466,7 +526,8 @@ mod tests {
 
     #[test]
     fn parse_tokens_validates_access_token() {
-        let ok = br#"{"access_token":"AT","refresh_token":"RT","id_token":"h.p.s","expires_in":3600}"#;
+        let ok =
+            br#"{"access_token":"AT","refresh_token":"RT","id_token":"h.p.s","expires_in":3600}"#;
         let t = parse_tokens(ok).unwrap();
         assert_eq!(t.access_token, "AT");
         assert_eq!(t.refresh_token.as_deref(), Some("RT"));

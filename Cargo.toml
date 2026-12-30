@@ -7,7 +7,6 @@ description = "Shared 30-day free-account gate (Connections OAuth 2.0 PKCE + off
 repository = "https://github.com/LunarWerxs/lw-account"
 
 [dependencies]
-base64 = "0.23"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,3 +19,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

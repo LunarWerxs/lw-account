@@ -80,6 +80,7 @@ unsafe fn dpapi_call(input: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
     // SAFETY: DPAPI guarantees `out.pbData` is valid for `out.cbData` bytes and allocated with LocalAlloc.
     let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+    // SAFETY: `out.pbData` was returned non-null by DPAPI via `LocalAlloc` and is not accessed after this free.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(out.pbData as *mut c_void)));
     }
