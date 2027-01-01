@@ -113,7 +113,7 @@ pub fn request(
         .arg("=https")
         .arg("--tlsv1.2")
         .arg("--connect-timeout")
-        .arg(timeout_secs.min(15).max(1).to_string())
+        .arg(timeout_secs.clamp(1, 15).to_string())
         .arg("--max-time")
         .arg(timeout_secs.max(1).to_string())
         .arg("-X")
@@ -144,10 +144,10 @@ pub fn request(
     }
 
     let mut child = cmd.spawn().ok()?;
-    if !body.is_empty() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(body);
-        }
+    if !body.is_empty()
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(body);
     }
 
     let mut raw = Vec::with_capacity(max_resp.min(64 * 1024).saturating_add(16));

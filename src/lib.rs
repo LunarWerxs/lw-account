@@ -45,7 +45,8 @@ pub const GITHUB_ORG_URL: &str = "https://github.com/LunarWerxs";
 pub const DISCORD_URL: &str = "https://lunarwerx.com/discord";
 pub const DEFAULT_PRIVACY_URL: &str = "https://lunarwerx.com/privacy";
 pub const DEFAULT_TERMS_URL: &str = "https://lunarwerx.com/terms";
-pub const DELETE_ACCOUNT_URL: &str = "https://myaccount.connections.icu/data-privacy#delete-account";
+pub const DELETE_ACCOUNT_URL: &str =
+    "https://myaccount.connections.icu/data-privacy#delete-account";
 
 /// Standardized About metadata exposed to desktop UIs via `/api/account/status`
 /// and rendered by `LwAccountGate.renderAboutSection(el)`.
@@ -445,13 +446,11 @@ impl AccountGate {
             g.last_error = None;
         }
 
-        if open_browser {
-            if let Err(err) = http::open_browser(&auth_url) {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.pending = None;
-                g.last_error = Some(err.clone());
-                return Err(AccountError(err));
-            }
+        if open_browser && let Err(err) = http::open_browser(&auth_url) {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending = None;
+            g.last_error = Some(err.clone());
+            return Err(AccountError(err));
         }
 
         let inner = Arc::clone(&self.inner);
@@ -653,9 +652,18 @@ mod tests {
         let now = now_unix();
         let start_t1f = t1f.status_at(false, now, None).first_run_unix;
         // All apps start blocked at day 30+.
-        assert!(t1f.status_at(false, start_t1f + 35 * SECS_PER_DAY, None).blocked);
-        assert!(t1p.status_at(false, start_t1f + 35 * SECS_PER_DAY, None).blocked);
-        assert!(t1c.status_at(false, start_t1f + 35 * SECS_PER_DAY, None).blocked);
+        assert!(
+            t1f.status_at(false, start_t1f + 35 * SECS_PER_DAY, None)
+                .blocked
+        );
+        assert!(
+            t1p.status_at(false, start_t1f + 35 * SECS_PER_DAY, None)
+                .blocked
+        );
+        assert!(
+            t1c.status_at(false, start_t1f + 35 * SECS_PER_DAY, None)
+                .blocked
+        );
 
         // Save a DPAPI-sealed account row under t1f (with rotated kid so offline DPAPI path verifies).
         let header = oauth::b64url(br#"{"alg":"RS256","typ":"JWT","kid":"rotated-test-kid"}"#);
@@ -703,8 +711,14 @@ mod tests {
         let after = t1p.sign_out(false).unwrap();
         assert_eq!(after.state, "account_required");
         assert!(after.blocked);
-        assert!(t1f.status_at(false, start_t1f + 40 * SECS_PER_DAY, None).blocked);
-        assert!(t1c.status_at(false, start_t1f + 40 * SECS_PER_DAY, None).blocked);
+        assert!(
+            t1f.status_at(false, start_t1f + 40 * SECS_PER_DAY, None)
+                .blocked
+        );
+        assert!(
+            t1c.status_at(false, start_t1f + 40 * SECS_PER_DAY, None)
+                .blocked
+        );
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }

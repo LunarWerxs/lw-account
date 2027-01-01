@@ -120,8 +120,8 @@ pub fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
             _ => return Err(err()),
         };
     let mut out = Vec::with_capacity(out_len);
-    let mut chunks = data.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<4>();
+    for c in chunks {
         let v0 = DECODE_TABLE[c[0] as usize];
         let v1 = DECODE_TABLE[c[1] as usize];
         let v2 = DECODE_TABLE[c[2] as usize];
@@ -135,7 +135,7 @@ pub fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
         out.push((n >> 8) as u8);
         out.push(n as u8);
     }
-    match chunks.remainder() {
+    match rest {
         [a, b] => {
             let v0 = DECODE_TABLE[*a as usize];
             let v1 = DECODE_TABLE[*b as usize];
@@ -178,10 +178,10 @@ pub fn fetch_live_jwks() -> Result<Vec<Jwk>, String> {
         .ok_or_else(|| "signing keys reply missing keys array".to_string())?;
     let mut out = Vec::new();
     for item in keys {
-        if let Ok(jwk) = serde_json::from_value::<Jwk>(item.clone()) {
-            if jwk.kty == "RSA" {
-                out.push(jwk);
-            }
+        if let Ok(jwk) = serde_json::from_value::<Jwk>(item.clone())
+            && jwk.kty == "RSA"
+        {
+            out.push(jwk);
         }
     }
     Ok(out)
@@ -285,12 +285,12 @@ pub fn verify_id_token_with_keys(
     }
 
     let iat = payload.get("iat").and_then(serde_json::Value::as_i64);
-    if let Some(iat_val) = iat {
-        if iat_val <= 0 || iat_val > now_unix.saturating_add(IAT_SKEW_SECS) {
-            return Err(VerifyError::Invalid(
-                "JWT iat claim is out of range".to_string(),
-            ));
-        }
+    if let Some(iat_val) = iat
+        && (iat_val <= 0 || iat_val > now_unix.saturating_add(IAT_SKEW_SECS))
+    {
+        return Err(VerifyError::Invalid(
+            "JWT iat claim is out of range".to_string(),
+        ));
     }
 
     let email = payload
@@ -540,11 +540,11 @@ impl BigNat {
 
     fn sub_in_place(&mut self, rhs: &Self) {
         let mut borrow = 0u64;
-        for i in 0..self.0.len() {
-            let a = u64::from(self.0[i]);
+        for (i, limb) in self.0.iter_mut().enumerate() {
+            let a = u64::from(*limb);
             let b = u64::from(rhs.0.get(i).copied().unwrap_or(0));
             let diff = a.wrapping_sub(b).wrapping_sub(borrow);
-            self.0[i] = diff as u32;
+            *limb = diff as u32;
             borrow = (diff >> 63) & 1;
         }
         self.trim();
@@ -554,9 +554,9 @@ impl BigNat {
         let n = self.0.len().max(rhs.0.len());
         self.0.resize(n, 0);
         let mut carry = 0u64;
-        for i in 0..n {
-            let sum = u64::from(self.0[i]) + u64::from(rhs.0.get(i).copied().unwrap_or(0)) + carry;
-            self.0[i] = sum as u32;
+        for (i, limb) in self.0.iter_mut().enumerate() {
+            let sum = u64::from(*limb) + u64::from(rhs.0.get(i).copied().unwrap_or(0)) + carry;
+            *limb = sum as u32;
             carry = sum >> 32;
         }
         if carry != 0 {
@@ -855,8 +855,9 @@ mod tests {
             "exp": now - 10_000
         });
         let jwt = key.sign_jwt(&header, &valid_payload);
-        let claims = verify_id_token_with_keys(&jwt, client_id, ISSUER, now, &[key.jwk.clone()])
-            .expect("valid signed JWT with past exp should verify offline");
+        let claims =
+            verify_id_token_with_keys(&jwt, client_id, ISSUER, now, std::slice::from_ref(&key.jwk))
+                .expect("valid signed JWT with past exp should verify offline");
         assert_eq!(claims.sub, "usr_123");
         assert_eq!(claims.email, "user@example.com");
         assert_eq!(claims.name, "Ada");
@@ -876,7 +877,13 @@ mod tests {
         parts[1] = tampered_payload;
         let tampered = parts.join(".");
         assert!(matches!(
-            verify_id_token_with_keys(&tampered, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &tampered,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::Invalid(_))
         ));
 
@@ -889,7 +896,13 @@ mod tests {
         });
         let bad_iss_jwt = key.sign_jwt(&header, &bad_iss);
         assert!(matches!(
-            verify_id_token_with_keys(&bad_iss_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &bad_iss_jwt,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::Invalid(_))
         ));
 
@@ -902,7 +915,13 @@ mod tests {
         });
         let bad_aud_jwt = key.sign_jwt(&header, &bad_aud);
         assert!(matches!(
-            verify_id_token_with_keys(&bad_aud_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &bad_aud_jwt,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::Invalid(_))
         ));
 
@@ -915,7 +934,13 @@ mod tests {
         });
         let no_sub_jwt = key.sign_jwt(&header, &no_sub);
         assert!(matches!(
-            verify_id_token_with_keys(&no_sub_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &no_sub_jwt,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::Invalid(_))
         ));
 
@@ -923,7 +948,13 @@ mod tests {
         let other_hdr = serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": "rotated-kid"});
         let rotated_jwt = key.sign_jwt(&other_hdr, &valid_payload);
         assert!(matches!(
-            verify_id_token_with_keys(&rotated_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &rotated_jwt,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::UnknownKid(Some(_)))
         ));
 
@@ -931,7 +962,13 @@ mod tests {
         let none_hdr = serde_json::json!({"alg": "none", "kid": "test-kid-1"});
         let none_jwt = key.sign_jwt(&none_hdr, &valid_payload);
         assert!(matches!(
-            verify_id_token_with_keys(&none_jwt, client_id, ISSUER, now, &[key.jwk.clone()]),
+            verify_id_token_with_keys(
+                &none_jwt,
+                client_id,
+                ISSUER,
+                now,
+                std::slice::from_ref(&key.jwk)
+            ),
             Err(VerifyError::Invalid(_))
         ));
 

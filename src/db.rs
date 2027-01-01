@@ -70,14 +70,14 @@ fn default_shared_db_path() -> PathBuf {
 
 /// Open (creating parent directories if needed) and migrate the SQLite database.
 pub fn open_and_migrate(path: &Path) -> Result<Connection, String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("couldn't create account data directory: {e}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("couldn't create account data directory: {e}"))?;
     }
-    let conn = Connection::open(path)
-        .map_err(|e| format!("couldn't open account database: {e}"))?;
+    let conn =
+        Connection::open(path).map_err(|e| format!("couldn't open account database: {e}"))?;
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
